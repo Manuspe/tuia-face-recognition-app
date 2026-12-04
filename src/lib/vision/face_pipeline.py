@@ -78,6 +78,47 @@ def load_scrfd_detector(
     return app.det_model
 
 
+def _parse_scrfd_detections(
+    bboxes: np.ndarray | None,
+    kpss: np.ndarray | None,
+    height: int,
+    width: int,
+    det_score_threshold: float,
+    min_face_size: int,
+    pad: int = 0,
+) -> list[dict[str, Any]]:
+    """Convierte las salidas crudas de SCRFD en detecciones ordenadas y ajustadas a la imagen original."""
+    if bboxes is None or len(bboxes) == 0:
+        return []
+
+    detections: list[dict[str, Any]] = []
+    for idx, raw_box in enumerate(bboxes):
+        score = float(raw_box[4]) if len(raw_box) >= 5 else 1.0
+        if score < det_score_threshold:
+            continue
+
+        x1, y1, x2, y2 = clip_box(
+            int(round(float(raw_box[0]) - pad)),
+            int(round(float(raw_box[1]) - pad)),
+            int(round(float(raw_box[2]) - pad)),
+            int(round(float(raw_box[3]) - pad)),
+            height,
+            width,
+        )
+        if min(x2 - x1, y2 - y1) < min_face_size:
+            continue
+
+        kps = (
+            np.asarray(kpss[idx], dtype=np.float32) - float(pad)
+            if kpss is not None and idx < len(kpss)
+            else None
+        )
+        detections.append({"bbox": (x1, y1, x2, y2), "score": score, "kps": kps})
+
+    detections.sort(key=lambda item: item["score"], reverse=True)
+    return detections
+
+
 def detect_faces_with_landmarks(
     detector: Any,
     image_bgr: np.ndarray,
@@ -90,35 +131,22 @@ def detect_faces_with_landmarks(
 
     height, width = image_bgr.shape[:2]
     bboxes, kpss = detector.detect(image_bgr, max_num=0, metric="default")
-    if bboxes is None or len(bboxes) == 0:
-        return []
+    detections = _parse_scrfd_detections(
+        bboxes, kpss, height, width, det_score_threshold, min_face_size, pad=0
+    )
+    if detections:
+        return detections
 
-    detections: list[dict[str, Any]] = []
-    for idx, raw_box in enumerate(bboxes):
-        score = float(raw_box[4]) if len(raw_box) >= 5 else 1.0
-        if score < det_score_threshold:
-            continue
-
-        x1, y1, x2, y2 = clip_box(
-            int(round(float(raw_box[0]))),
-            int(round(float(raw_box[1]))),
-            int(round(float(raw_box[2]))),
-            int(round(float(raw_box[3]))),
-            height,
-            width,
-        )
-        if min(x2 - x1, y2 - y1) < min_face_size:
-            continue
-
-        kps = (
-            np.asarray(kpss[idx], dtype=np.float32)
-            if kpss is not None and idx < len(kpss)
-            else None
-        )
-        detections.append({"bbox": (x1, y1, x2, y2), "score": score, "kps": kps})
-
-    detections.sort(key=lambda item: item["score"], reverse=True)
-    return detections
+    # Fallback con padding para retratos recortados muy cerca del borde,
+    # donde SCRFD suele fallar por falta de contexto alrededor del rostro.
+    pad = max(32, int(round(max(height, width) * 0.4)))
+    padded = cv2.copyMakeBorder(
+        image_bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+    )
+    bboxes_pad, kpss_pad = detector.detect(padded, max_num=0, metric="default")
+    return _parse_scrfd_detections(
+        bboxes_pad, kpss_pad, height, width, det_score_threshold, min_face_size, pad=pad
+    )
 
 
 def align_face_from_landmarks(
