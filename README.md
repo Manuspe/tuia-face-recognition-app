@@ -1,6 +1,8 @@
 # TP1 - Sistema de Reconocimiento Facial
 
-Plantilla base para desarrollar un sistema completo de detección, alineación, extracción de embeddings e identificación/verificación facial.
+**Alumno:** Emanuel Speranza (TUIA - FCEIA, UNR)
+
+Trabajo práctico de detección, alineación y reconocimiento facial integrado en una aplicación web con FastAPI, pgvector y Gradio.
 
 > 📄 El enunciado completo del trabajo práctico está en [ENUNCIADO.md](ENUNCIADO.md).
 
@@ -37,14 +39,18 @@ tuia-face-recognition-app/
 │       ├── api.py               # Endpoints /upload, /insert, /predict, /status, /files
 │       ├── config.py            # Configuración vía .env
 │       ├── schemas.py
+│       ├── models/
+│       │   └── custom_cnn.py    # Red convolucional propia y exportación a ONNX
+│       ├── vision/
+│       │   └── face_pipeline.py # Detección SCRFD, alineación y preprocesamiento
 │       ├── services/
-│       │   ├── face_service.py  # ⚠️ Funciones a implementar
+│       │   ├── face_service.py  # Servicio principal de rostros y embeddings
 │       │   └── task_manager.py
 │       └── storage/
 │           ├── base.py
 │           ├── embedding_store.py   # Persistencia en JSON
 │           └── pgvector_store.py    # Persistencia en PostgreSQL + pgvector
-├── models/                      # Modelo entrenado (.pth / .onnx), no se versiona
+├── models/                      # Modelos ONNX (.onnx), no se versionan
 ├── output/                      # Imágenes subidas y resultados, no se versiona
 ├── requirements.txt
 ├── Dockerfile
@@ -63,9 +69,13 @@ tuia-face-recognition-app/
 
 ## Configurá tu modelo
 
-Entrená tu modelo y guardalo dentro de la carpeta `models`. El backend admite modelos con extensión **.pth** (PyTorch, se carga con `torch.load` el modelo completo) o **.onnx** (se carga con `onnxruntime`). Si usan otro framework, expórtenlo a **.onnx**.
+Descargá los archivos desde `https://drive.google.com/drive/folders/174FR-y0Gxnc5qVAUEmC6XsxA9S0RdxhJ?usp=sharing` (generados en `2-train.ipynb`) y copialos en `models/`:
 
-Recordá actualizar la configuración del `.env` correspondiente (`MODEL_NAME`, `EMBEDDING_DIM`, `FACE_SIZE`, `SIMILARITY_THRESHOLD`) para que apunte a tu modelo.
+- `models/w600k_r50.onnx` (modelo principal, embeddings de 512 dimensiones, entrada de 112x112)
+- `models/det_10g.onnx` (detector SCRFD; si `DETECTOR_MODEL_NAME` se deja vacío en `.env`, InsightFace lo baja solo)
+- `models/custom_cnn.onnx` (opcional, CNN propia de 256 dimensiones; para usarla cambiar `MODEL_NAME=custom_cnn.onnx` y `EMBEDDING_DIM=256` en `.env`)
+
+El umbral operativo calibrado (`SIMILARITY_THRESHOLD=0.38`) ya viene configurado en `.env.docker.example` y `.env.local.example`.
 
 > El backend no arranca si no existe el archivo `models/<MODEL_NAME>`.
 
@@ -169,37 +179,45 @@ No hardcodeen parámetros: configúrenlos mediante `.env`.
 - Persistencia configurable en JSON o en PostgreSQL + pgvector (`USE_PGVECTOR`).
 - Frontend para registrar identidades, predecir y visualizar los resultados (cajas, etiquetas y keypoints).
 
-### A implementar por el grupo (`src/lib/services/face_service.py`)
+### Implementación propia (`src/lib/services/face_service.py` y `src/lib/vision/face_pipeline.py`)
 
-Estas funciones hoy lanzan `NotImplementedError`:
+Tanto las notebooks como el backend usan las mismas funciones de `face_pipeline.py`:
 
-1. `detect_faces`: detección de rostros. Devuelve las cajas `(x1, y1, x2, y2)`.
-2. `align_face`: alineación con landmarks y normalización a `FACE_SIZE`. Devuelve un `AlignedFace`.
-3. `extract_embedding_from_face`: extracción del embedding de dimensión `EMBEDDING_DIM`, normalizado L2.
+1. `detect_faces`: detecta rostros con SCRFD (`det_10g.onnx`) con fallback automático de padding (40%) para retratos recortados cerca del borde, descarta detecciones con score menor a `DET_SCORE_THRESHOLD` o lado menor a `MIN_FACE_SIZE`, y devuelve las cajas `(x1, y1, x2, y2)`.
+2. `align_face`: busca los 5 puntos clave en un recorte ampliado según `ALIGN_MARGIN` (o en la imagen entera si no hay buen solapamiento), alinea con `norm_crop` a `112x112` en BGR y devuelve los keypoints relativos a `(x1, y1)`.
+3. `extract_embedding_from_face`: pasa la imagen a RGB escalada en `[-1, 1]`, corre el modelo (`.onnx` o `.pth`) y normaliza el vector resultante con norma L2.
 
-Ver detalles y recomendaciones en [ENUNCIADO.md](ENUNCIADO.md#4-parte-3--integración-en-la-aplicación).
+## Modelo y comparación
 
-## Modelo y fine-tuning
+- **Notebooks en Google Colab:**
+  - Parte 1 (`1-pre-processing.ipynb`): https://colab.research.google.com/drive/1GabPBJ59yoUVbKd2y3OAqoW4YLPLOW-n?usp=sharing
+  - Parte 2 (`2-train.ipynb`): https://colab.research.google.com/drive/1G3d3ZE_9a2Ob8By8gIayr4QIpdqy6W34?usp=sharing
+- **Modelo usado en la app:** ArcFace ResNet50 (`w600k_r50.onnx` del paquete `buffalo_l` de InsightFace, embeddings de 512 dimensiones, licencia de investigación / uso no comercial).
+- **Link de descarga de los modelos:** `https://drive.google.com/drive/folders/174FR-y0Gxnc5qVAUEmC6XsxA9S0RdxhJ?usp=sharing`.
+- **Modelo propio comparado:** `CustomFaceCNN` (`src/lib/models/custom_cnn.py`), red convolucional de 4 y 5 bloques (`Conv2d 3x3 + BatchNorm + ReLU + MaxPool`), `AdaptiveAvgPool2d`, `Dropout` y embedding de 256 dimensiones normalizado con L2. Se probaron 3 configuraciones sobre las 85 clases conocidas; la mejor variante (`Exp2_Reg_5b_Aug`: 5 bloques, aumentación *online*, `Dropout(0.3)` y `AdamW`) alcanzó `85.07%` de accuracy en `val_closed` (`9.06 MB`).
+- **Umbral de similitud (`SIMILARITY_THRESHOLD`):** **`0.38`** (`0.3762` calibrado en escenario 1:N open-set sobre validación `val_closed + val_open` minimizando `FAR_1N + FRR_1N`; como referencia, el EER 1:1 en `val_open` fue `0.1222` para ArcFace y `0.2901` para la CNN propia).
 
-Completar en la entrega final:
+| Métrica | CNN propia (`Exp2_Reg_5b_Aug`) | ArcFace (`w600k_r50.onnx`) |
+|---|---|---|
+| AUC (1:1 en `test_open`) | `0.8577` | `0.9980` |
+| EER (1:1 en `test_open`) | `0.2201` | `0.0034` |
+| TAR @ FAR=1e-2 / 1e-3 | `0.2090` / `0.0727` | `0.9965` / `0.9952` |
+| Top-1 / Top-5 (1:N en `test_closed`) | `0.8211` / `0.9475` | `0.9965` / `0.9977` |
+| Precision / Recall / F1 (macro) | `0.827 / 0.819 / 0.818` | `0.996 / 0.996 / 0.996` |
+| Acierto conocidas c/umbral (1:N) | `0.5817` (`thr=0.8675`) | `0.9931` (`thr=0.3762`) |
+| Rechazo `unknown` (1:N en `test_open`) | `0.8775` | `1.0000` |
+| Clustering `test_open` (ARI / NMI / Sil) | `0.5417 / 0.6658 / 0.1553` | `0.9960 / 0.9961 / 0.5495` |
+| Tamaño / Tiempo CPU (Colab) | `9.06 MB` / `8.54 ms` | `166.31 MB` / `418.95 ms` |
 
-- Modelo elegido y link público de descarga
-- Arquitectura (ResNet, EfficientNet, ViT, CNN custom, etc.)
-- Justificación técnica y trade-offs frente al modelo descartado
-- Hiperparámetros y proceso de entrenamiento / fine-tuning
-- Umbral de similitud elegido y cómo se calibró
-- Análisis de errores (FP/FN)
-- Métricas: accuracy, precision, recall, AUC/EER
+- **Errores observados:** los falsos negativos ocurren principalmente en perfiles marcados, lentes oscuros, cambios fuertes de iluminación o recortes parciales ruidosos del dataset. En la CNN propia aparecen falsos positivos entre personas con rasgos o iluminación parecidos (al entrenar solo con 85 identidades), mientras que en ArcFace los pares negativos más altos en 1:1 rondan `0.20–0.22` (muy por debajo del umbral `0.38`, logrando `0` falsos positivos en la prueba 1:N).
 
 ## Dataset
 
-Documentar:
-
-- Fuente de las imágenes (propias y/o públicas) y su licencia
-- Cantidad por clase/persona
-- Balance de clases
-- Variaciones (iluminación, pose, expresión)
-- Reglas de filtrado y calidad
+- **Fuente y licencia:** Pins Face Recognition (`hereisburak/pins-face-recognition` en Kaggle, 105 celebridades y `17.534` fotos, `86` a `237` por identidad, uso académico).
+- **Limpieza y alineación (`1-pre-processing.ipynb`):** se filtraron archivos dañados (`0`), sin rostro (`0` tras fallback padding 40% en SCRFD), multi-rostro (`17`), caja `< 40 px` (`42`), borrosas o exposición extrema (`234`), duplicados por `dHash`/`coseno > 0.95` (`703`) y `1` imagen removida por control de fuga `train`/`eval`. Todas las caras quedaron alineadas en `112x112`.
+- **Partición final (`16.537` imágenes / `105` identidades):**
+  - **Closed-set (85 identidades):** `train` (`10.069`), `val_closed` (`2.157`), `test_closed` (`2.158`).
+  - **Open-set (20 identidades nunca vistas):** `val_open` (`528`, 5 identidades para calibración) y `test_open` (`1.625`, 15 identidades para verificación 1:1 y rechazo `unknown`).
 
 ## Notas importantes
 

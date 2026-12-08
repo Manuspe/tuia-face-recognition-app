@@ -10,6 +10,14 @@ import torch
 import onnxruntime
 from lib.schemas import EmbeddingRecord, FaceDetection, PredictResult, AlignedFace
 from lib.storage.base import EmbeddingStoreProtocol
+from lib.vision.face_pipeline import (
+    align_face_from_landmarks,
+    detect_faces_with_landmarks,
+    expand_box,
+    l2_normalize,
+    load_scrfd_detector,
+    preprocess_face_bgr,
+)
 import os 
 import logging
 
@@ -81,16 +89,13 @@ class FaceService:
         raise ValueError(f"Unsupported model format (expected .pth or .onnx): {model_path}")
 
     def _load_detector(self, detector_path: Path | None) -> any:
-        """
-        Load the face detector once (called from __init__).
-        By default loads a .pth / .onnx file from DETECTOR_MODEL_NAME, or returns None
-        when it is not set. Override it if your detector comes from a library
-        (InsightFace, OpenCV YuNet, MTCNN, etc.) and configure it with
-        self.det_score_threshold and self.det_input_size.
-        """
-        if detector_path is None:
-            return None
-        return self._load_model(detector_path)
+        """Carga una sola vez el detector SCRFD al iniciar el servicio."""
+        return load_scrfd_detector(
+            detector_path=detector_path,
+            det_score_threshold=self.det_score_threshold,
+            det_input_size=self.det_input_size,
+            use_gpu=False,
+        )
 
     def _load_image(self, source_path: str) -> np.ndarray:
         image = cv2.imread(source_path)
@@ -109,28 +114,137 @@ class FaceService:
         return float(inter / union) if union > 0 else 0.0
     
     def detect_faces(self, image: np.ndarray) -> list[tuple[int, int, int, int]]:
-        """
-        Each box is (x1, y1, x2, y2) in pixels (InsightFace convention).
-        Return a list of tuples with the coordinates of the faces detected in the image.
-        """
-        raise NotImplementedError("Not implemented")
+        """Detecta rostros en la imagen BGR y devuelve la lista de cajas (x1, y1, x2, y2)."""
+        if image is None or image.size == 0:
+            return []
+        height, width = image.shape[:2]
+        detections = detect_faces_with_landmarks(
+            self.detector,
+            image,
+            det_score_threshold=self.det_score_threshold,
+            min_face_size=self.min_face_size,
+        )
+        return [
+            self._clip_xyxy(
+                det["bbox"][0], det["bbox"][1], det["bbox"][2], det["bbox"][3],
+                height,
+                width,
+            )
+            for det in detections
+        ]
 
+    def _match_detection_by_iou(
+        self,
+        detections: list[dict],
+        target_box: np.ndarray,
+        offset_x: int = 0,
+        offset_y: int = 0,
+    ) -> tuple[dict | None, float]:
+        """Busca la detección con mayor IoU respecto a la caja original."""
+        best_det: dict | None = None
+        best_iou = -1.0
+        for det in detections:
+            bx1, by1, bx2, by2 = det["bbox"]
+            shifted = np.array(
+                [bx1 + offset_x, by1 + offset_y, bx2 + offset_x, by2 + offset_y],
+                dtype=np.float32,
+            )
+            iou_val = self._iou(shifted, target_box)
+            if iou_val > best_iou:
+                best_iou = iou_val
+                kps = det["kps"]
+                shifted_kps = (
+                    kps + np.array([offset_x, offset_y], dtype=np.float32)
+                    if kps is not None
+                    else None
+                )
+                best_det = {
+                    "bbox": tuple(int(v) for v in shifted),
+                    "score": det["score"],
+                    "kps": shifted_kps,
+                }
+        return best_det, best_iou
 
     def align_face(
         self, image: np.ndarray, box: tuple[int, int, int, int]
     ) -> AlignedFace:
         """
-        Crop using box (x1, y1, x2, y2) and run FaceAnalysis on the crop.
-        Return an AlignedFace object.
+        Obtiene los 5 landmarks alrededor de la caja y alinea el rostro a face_size.
+        Los keypoints se guardan relativos a (x1, y1) porque el frontend les suma ese origen.
         """
-        raise NotImplementedError("Not implemented")
+        height, width = image.shape[:2]
+        x1, y1, x2, y2 = self._clip_xyxy(box[0], box[1], box[2], box[3], height, width)
+        target_box = np.array([x1, y1, x2, y2], dtype=np.float32)
+
+        rx1, ry1, rx2, ry2 = expand_box((x1, y1, x2, y2), self.align_margin, height, width)
+        roi = image[ry1:ry2, rx1:rx2]
+        roi_dets = detect_faces_with_landmarks(
+            self.detector,
+            roi,
+            det_score_threshold=self.det_score_threshold,
+            min_face_size=self.min_face_size,
+        )
+        best_det, best_iou = self._match_detection_by_iou(
+            roi_dets, target_box, offset_x=rx1, offset_y=ry1
+        )
+
+        # Si en el recorte no engancha bien la cara, se prueba sobre la imagen entera
+        if best_det is None or best_iou < 0.2:
+            full_dets = detect_faces_with_landmarks(
+                self.detector,
+                image,
+                det_score_threshold=self.det_score_threshold,
+                min_face_size=self.min_face_size,
+            )
+            full_det, full_iou = self._match_detection_by_iou(full_dets, target_box)
+            if full_det is not None and full_iou > best_iou:
+                best_det = full_det
+
+        if best_det is not None and best_det["kps"] is not None:
+            kps_global = best_det["kps"]
+            aligned_bgr = align_face_from_landmarks(
+                image, kps_global, face_size=self.face_size
+            )
+            kps_rel = kps_global - np.array([x1, y1], dtype=np.float32)
+        else:
+            crop = image[y1:y2, x1:x2]
+            aligned_bgr = cv2.resize(
+                crop, (self.face_size, self.face_size), interpolation=cv2.INTER_LINEAR
+            )
+            kps_rel = None
+
+        return AlignedFace(
+            bbox=[x1, y1, x2, y2],
+            keypoints=kps_rel,
+            image=aligned_bgr,
+        )
 
     def extract_embedding_from_face(self, face: AlignedFace) -> list[float]:
-        """
-        Extract embedding from face.
-        Return a list of floats representing the embedding of the face.
-        """
-        raise NotImplementedError("Not implemented")
+        """Extrae el embedding del rostro alineado y lo devuelve normalizado con L2."""
+        if face.embedding is not None:
+            emb = l2_normalize(np.asarray(face.embedding, dtype=np.float32))
+            return [float(v) for v in emb.tolist()]
+
+        inp = preprocess_face_bgr(face.image, face_size=self.face_size)
+
+        if isinstance(self.model, onnxruntime.InferenceSession):
+            input_name = self.model.get_inputs()[0].name
+            raw_out = self.model.run(None, {input_name: inp})[0]
+        elif isinstance(self.model, torch.nn.Module):
+            self.model.eval()
+            with torch.no_grad():
+                tensor = torch.from_numpy(inp)
+                out = (
+                    self.model.extract_embedding(tensor)
+                    if hasattr(self.model, "extract_embedding")
+                    else self.model(tensor)
+                )
+                raw_out = out.cpu().numpy()
+        else:
+            raise ValueError(f"Formato de modelo no soportado: {type(self.model)}")
+
+        emb = l2_normalize(raw_out)
+        return [float(v) for v in emb.tolist()]
         
     def _cosine(self, a: np.ndarray, b: np.ndarray) -> float:
         denom = np.linalg.norm(a) * np.linalg.norm(b)
